@@ -1,9 +1,15 @@
-"""Lightweight in-process rate limiting.
+"""Rate limiting: a sliding window keyed by client IP (or user id) + route.
 
-A sliding-window counter keyed by client IP (or user id) + route, used to blunt
-brute-force and spam against the auth endpoints and to cap write-heavy ones. It
-is per-process: behind multiple workers the effective limit scales with worker
-count. For a hard global cap use a shared store (Redis) or proxy-level limiting.
+Used to blunt brute-force and spam against the auth endpoints and to cap
+write-heavy ones. Two backends with the same semantics (at most `max_requests`
+in any `window_seconds`, then HTTP 429 with Retry-After):
+
+* Redis (when REDIS_URL is set): a sliding-window log in a sorted set, updated
+  atomically by one Lua script, so every API process shares one limit.
+* In-process (no REDIS_URL, or Redis unreachable): per-process lists of hit
+  times; behind several processes the effective limit scales with their count.
+  A Redis error never rejects a request: the check falls back to this backend
+  and the outage is logged, so users are not locked out.
 
 Client IP behind a proxy: the right-most X-Forwarded-For hop that is not one of
 our own trusted proxies. The left-most entry is client-controlled and must never
@@ -17,9 +23,13 @@ import weakref
 from collections import defaultdict
 from ipaddress import ip_address, ip_network
 
+import uuid
+
 from fastapi import HTTPException, Request, status
+from starlette.concurrency import run_in_threadpool
 
 from app.infrastructure.config import settings
+from app.infrastructure.redis_client import RedisError, get_redis, log_outage
 
 logger = logging.getLogger("testora.ratelimit")
 
@@ -96,6 +106,27 @@ def client_ip(request: Request) -> str:
     return resolved
 
 
+REDIS_KEY_PREFIX = "testora:ratelimit:"
+
+# Sliding-window log, atomic in Redis. KEYS[1] = bucket; ARGV = now (ms),
+# window (ms), limit, unique member. Drops hits older than the window; if the
+# bucket is full returns {0, oldest hit ms}, else records the hit and returns {1, 0}.
+_SLIDING_WINDOW_LUA = """
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+if redis.call('ZCARD', key) >= limit then
+  local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+  return {0, tonumber(oldest[2])}
+end
+redis.call('ZADD', key, now, ARGV[4])
+redis.call('PEXPIRE', key, window)
+return {1, 0}
+"""
+
+
 _limiters: "weakref.WeakSet[RateLimiter]" = weakref.WeakSet()
 
 
@@ -106,11 +137,22 @@ def reset_all_limiters() -> None:
             limiter._hits.clear()
 
 
+def _too_many(retry_after: int) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Too many attempts. Please wait and try again.",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 class RateLimiter:
-    def __init__(self, max_requests: int, window_seconds: int, name: str | None = None):
+    def __init__(self, max_requests: int, window_seconds: int, name: str | None = None, redis_client=None):
         self.max_requests = max_requests
         self.window = window_seconds
         self.name = name
+        # None = use the shared client from REDIS_URL (if any) at check time.
+        self._redis = redis_client
+        self._script = None
         self._hits: dict[str, list[float]] = defaultdict(list)
         self._lock = threading.Lock()
         self._last_sweep = time.monotonic()
@@ -127,26 +169,53 @@ class RateLimiter:
         for key in [k for k, hits in self._hits.items() if not hits or now - hits[-1] >= self.window]:
             del self._hits[key]
 
+    def _redis_client(self):
+        return self._redis if self._redis is not None else get_redis()
+
     def check(self, key: str) -> None:
+        """Count one request for `key`; raise HTTP 429 when over the limit."""
+        client = self._redis_client()
+        if client is not None:
+            try:
+                self._check_redis(client, key)
+                return
+            except RedisError as exc:
+                log_outage("rate limiting", exc)
+        self._check_local(key)
+
+    def _check_redis(self, client, key: str) -> None:
+        if self._script is None or self._script.registered_client is not client:
+            self._script = client.register_script(_SLIDING_WINDOW_LUA)
+        now_ms = int(time.time() * 1000)
+        window_ms = int(self.window * 1000)
+        allowed, oldest = self._script(
+            keys=[f"{REDIS_KEY_PREFIX}{self.window}:{key}"],
+            args=[now_ms, window_ms, self.max_requests, f"{now_ms}-{uuid.uuid4().hex[:12]}"],
+            client=client,
+        )
+        if not int(allowed):
+            raise _too_many(max(1, (int(oldest) + window_ms - now_ms) // 1000 + 1))
+
+    def _check_local(self, key: str) -> None:
         now = time.monotonic()
         with self._lock:
             self._sweep(now)
             recent = [t for t in self._hits[key] if now - t < self.window]
             if len(recent) >= self.max_requests:
                 self._hits[key] = recent
-                retry = int(self.window - (now - recent[0])) + 1
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Too many attempts. Please wait and try again.",
-                    headers={"Retry-After": str(retry)},
-                )
+                raise _too_many(int(self.window - (now - recent[0])) + 1)
             recent.append(now)
             self._hits[key] = recent
 
     async def __call__(self, request: Request) -> None:
         resolved = self._client_ip(request)
+        key = f"{resolved}:{request.url.path}"
         try:
-            self.check(f"{resolved}:{request.url.path}")
+            if self._redis_client() is not None:
+                # A network round trip: keep it off the event loop.
+                await run_in_threadpool(self.check, key)
+            else:
+                self.check(key)
         except HTTPException:
             # Shows which address the bucket is keyed on. If `peer` is a proxy and
             # `bucket_ip` equals it, every client behind that proxy shares one

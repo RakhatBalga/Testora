@@ -1,8 +1,9 @@
-"""AI capabilities the use cases need, as interfaces.
+"""Capabilities the use cases need, as interfaces.
 
 The use cases call `get_writing_grader()` and its siblings; which provider
 answers (mock, Gemini, Qwen, ...) is decided outside the application layer and
-registered once with `configure` (see `app/bootstrap.py`).
+registered once with `configure` (see `app/bootstrap.py`). The same holds for
+the cache (`get_cache`).
 """
 
 from typing import Any, Callable, Protocol
@@ -28,6 +29,22 @@ class VocabularyCoach(Protocol):
     def generate_quiz(self, *, words: list[dict], native_language: str | None, num_questions: int) -> Any: ...
 
 
+class Cache(Protocol):
+    """Key-value cache with a time to live. Values are JSON-serialisable.
+
+    Implementations never raise on a backend outage: a failed read is a miss,
+    a failed write or delete is logged and ignored.
+    """
+
+    def get(self, key: str) -> Any | None: ...
+
+    def set(self, key: str, value: Any, ttl_seconds: int) -> None: ...
+
+    def delete(self, key: str) -> None: ...
+
+    def delete_prefix(self, prefix: str) -> int: ...
+
+
 _providers: dict[str, Callable[[], Any]] = {}
 
 
@@ -39,6 +56,10 @@ def configure(
 ) -> None:
     """Register the factories that build each capability (called at startup)."""
     _providers.update(writing=writing_grader, speaking=speaking_grader, vocabulary=vocabulary_coach)
+
+
+def configure_cache(cache: Callable[[], Cache]) -> None:
+    _providers["cache"] = cache
 
 
 def _resolve(name: str):
@@ -59,3 +80,7 @@ def get_speaking_grader() -> SpeakingGrader:
 
 def get_vocabulary_coach() -> VocabularyCoach:
     return _resolve("vocabulary")
+
+
+def get_cache() -> Cache:
+    return _resolve("cache")

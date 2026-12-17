@@ -292,6 +292,22 @@ def run(paths: list[Path], replace: bool):
         db.close()
 
     print(f"\nDone. added={stats['added']} skipped={stats['skipped']} blocked={stats['blocked']}")
+    _clear_catalog_cache()
+
+
+def _clear_catalog_cache() -> None:
+    """New content must show up now, not when the cached catalogue expires.
+
+    Clears the shared Redis cache when REDIS_URL is set. Without Redis each API
+    process has its own cache, which this process cannot reach: there the
+    catalogue updates within CATALOG_CACHE_TTL_SECONDS.
+    """
+    from app.application.catalog import CATALOG_PREFIX
+    from app.infrastructure.cache import build_cache
+
+    cleared = build_cache().delete_prefix(CATALOG_PREFIX)
+    if cleared:
+        print(f"Cleared {cleared} cached catalogue entr{'y' if cleared == 1 else 'ies'}.")
 
 
 def collect_paths(args: list[str]) -> list[Path]:

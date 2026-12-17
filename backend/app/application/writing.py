@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.application.catalog import WRITING_TASKS_KEY, cached_catalog
 from app.application.ai_gate import grading_admission, run_graded_pair
 from app.application.mistakes import clear_mistakes, record_mistakes
 from app.application.quota import (
@@ -86,8 +87,27 @@ def reconcile_stale_writing(db: Session, user_id: int | None = None, *, started_
     return len(rows) + released
 
 
-def list_tasks(db: Session) -> list[WritingTask]:
-    return db.query(WritingTask).order_by(WritingTask.task_type).all()
+_TASK_FIELDS = (
+    "id",
+    "task_type",
+    "essay_type",
+    "title",
+    "prompt",
+    "image_url",
+    "visual_data",
+    "min_words",
+    "duration_minutes",
+)
+
+
+def list_tasks(db: Session) -> list[dict]:
+    """The Writing task catalogue (cached, see `catalog.cached_catalog`)."""
+
+    def load() -> list[dict]:
+        tasks = db.query(WritingTask).order_by(WritingTask.task_type, WritingTask.id).all()
+        return [{field: getattr(task, field) for field in _TASK_FIELDS} for task in tasks]
+
+    return cached_catalog(WRITING_TASKS_KEY, load)
 
 
 def get_task(db: Session, task_id: int) -> WritingTask | None:

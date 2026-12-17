@@ -132,6 +132,14 @@ class Settings(BaseSettings):
     # Max time a request waits for a free grading slot before getting a 503.
     GRADING_QUEUE_TIMEOUT_SECONDS: int = 30
 
+    # Redis for the job queue, the shared rate limiter and the cache.
+    # Empty = no Redis: in-process rate limiting and an in-process cache.
+    REDIS_URL: str = ""
+    # Seconds a content catalogue response (GET /tests, GET /writing/tasks) stays
+    # cached. The catalogue changes only on content import, which clears it.
+    # 0 disables the catalogue cache.
+    CATALOG_CACHE_TTL_SECONDS: int = Field(default=300, ge=0)
+
     @property
     def quota_exempt_user_ids(self) -> set[int]:
         return {int(u.strip()) for u in self.QUOTA_EXEMPT_USER_IDS.split(",") if u.strip().isdigit()}

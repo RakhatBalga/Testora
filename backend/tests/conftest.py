@@ -21,6 +21,16 @@ from sqlalchemy.pool import StaticPool  # noqa: E402
 import app.bootstrap  # noqa: E402, F401 - binds the AI ports, as app.main does
 
 
+@pytest.fixture(autouse=True)
+def _empty_cache():
+    """Each test starts with an empty catalogue cache (it is process-wide)."""
+    from app.application.ports import get_cache
+
+    get_cache().delete_prefix("")
+    yield
+    get_cache().delete_prefix("")
+
+
 @pytest.fixture()
 def api(monkeypatch, tmp_path):
     """TestClient on the real app, backed by an in-memory SQLite database.
