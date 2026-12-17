@@ -18,11 +18,13 @@ from app.infrastructure.errortracking import init_error_tracking
 from app.infrastructure.database import SessionLocal, engine
 from app.api.errors import register_error_handlers
 from app.api.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
+from app.application.ports import get_grading_queue
 from app.application.quota import reconcile_stale_reservations
 from app.application.speaking import reconcile_stale_speaking
 from app.application.writing import reconcile_stale_writing
 from app.infrastructure.ai.factory import effective_provider
 from app.infrastructure.ai.qwen import ping_qwen
+from app.infrastructure.redis_client import ping_redis
 from app.infrastructure.time import utcnow
 from app.api.routers import auth, tests, results, writing, speaking, analytics, learning, listening
 from app.api.routers import history, vocabulary
@@ -86,6 +88,25 @@ def _validate_ai_configuration() -> None:
         logger.info("AI grading provider: %s", provider)
 
 
+def _validate_queue_configuration() -> None:
+    """Queue mode needs a reachable Redis; in production, refuse to start without one.
+
+    Outside production only warn: submits answer 503 until Redis is up.
+    """
+    if not settings.queue_mode:
+        return
+    if not settings.REDIS_URL:
+        problem = "GRADING_MODE=queue but REDIS_URL is empty"
+    elif not get_grading_queue().ping():
+        problem = "GRADING_MODE=queue but Redis at REDIS_URL is not reachable"
+    else:
+        logger.info("Writing grading mode: queue (arq worker)")
+        return
+    if settings.is_production:
+        raise RuntimeError(f"Refusing to start in production: {problem}. Set REDIS_URL or GRADING_MODE=sync.")
+    logger.warning("%s; Writing submissions will be refused until Redis is reachable.", problem)
+
+
 def _reconcile_on_startup() -> None:
     """A killed worker leaves gradings pending and reservations charged: undo both."""
     try:
@@ -143,13 +164,17 @@ async def lifespan(app: FastAPI):
     # here aborts startup (fail fast) rather than degrading silently.
     _validate_security_configuration()
     _validate_ai_configuration()
+    await run_in_threadpool(_validate_queue_configuration)
     booted_at = utcnow()  # no request of this process can have started a grading earlier
     await run_in_threadpool(_reconcile_on_startup)
-    orphan_sweep = asyncio.create_task(_sweep_orphans_after_handover(booted_at))
+    # In queue mode the worker grades, not this process, so a pending row from
+    # before this boot may be a live job: leave it to the stale-window sweep.
+    orphan_sweep = None if settings.queue_mode else asyncio.create_task(_sweep_orphans_after_handover(booted_at))
     try:
         yield
     finally:
-        orphan_sweep.cancel()
+        if orphan_sweep is not None:
+            orphan_sweep.cancel()
 
 
 app = FastAPI(
@@ -236,7 +261,10 @@ async def health_ready(response: Response):
     """Readiness: only route traffic here once dependencies are usable.
 
     Verifies the database is reachable and reports the effective grader. The DB
-    check runs in the threadpool so it can't block the event loop.
+    check runs in the threadpool so it can't block the event loop. With
+    GRADING_MODE=queue, Redis (the job queue) must be reachable too; when Redis
+    only backs the rate limiter and cache it is reported but not required,
+    because both fall back to in-process state.
     """
     db_ok = await run_in_threadpool(_check_db)
     provider = effective_provider()
@@ -247,6 +275,13 @@ async def health_ready(response: Response):
         qwen = await ping_qwen()
         result["qwen"] = qwen
         grading_ok = grading_ok and qwen["ok"] and qwen["model_available"]
+    result["grading_mode"] = settings.GRADING_MODE
+    if settings.queue_mode:
+        queue_ok = await run_in_threadpool(get_grading_queue().ping)
+        result["redis"] = "ok" if queue_ok else "down"
+        grading_ok = grading_ok and queue_ok
+    elif settings.REDIS_URL:
+        result["redis"] = "ok" if await run_in_threadpool(ping_redis) else "down"
     ready = db_ok and grading_ok
     if not ready:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE

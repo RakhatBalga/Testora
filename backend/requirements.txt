@@ -20,6 +20,9 @@ google-genai==2.9.0
 httpx==0.28.1
 # IANA timezone database for APP_TIMEZONE (slim images ship none; without it day boundaries fall back to UTC).
 tzdata==2025.2
-# Redis client (REDIS_URL) of the shared rate limiter and the cache.
+# Redis client (REDIS_URL) of the shared rate limiter, the cache and the job queue.
 redis==5.3.1
 hiredis==3.5.0
+# Redis job queue for Writing grading (GRADING_MODE=queue, worker: `arq app.worker.WorkerSettings`).
+# Needs redis[hiredis]>=4.2,<6 (pinned above).
+arq==0.28.0

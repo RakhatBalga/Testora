@@ -27,8 +27,12 @@ _admission = threading.BoundedSemaphore(settings.MAX_CONCURRENT_GRADINGS * 2)
 _executor = ThreadPoolExecutor(max_workers=settings.MAX_CONCURRENT_GRADINGS, thread_name_prefix="grading")
 
 
+class GradingBusy(ServiceUnavailable):
+    """Every grading slot is taken. Transient: the queue worker retries the job."""
+
+
 def _busy() -> ApplicationError:
-    return ServiceUnavailable("Grading is busy right now. Please try again in a minute.", headers={"Retry-After": "30"})
+    return GradingBusy("Grading is busy right now. Please try again in a minute.", headers={"Retry-After": "30"})
 
 
 @contextmanager

@@ -4,7 +4,7 @@ import { useRef, useState } from "react";
 import { Button, Card } from "@/shared/ui";
 
 export function reviewState(submission: { status?: string; band: number | null; feedback: unknown }) {
-  if (submission.status === "pending") return "pending";
+  if (submission.status === "pending" || submission.status === "queued") return "pending";
   if (submission.status === "failed") return "failed";
   if (submission.band !== null) return "graded";
   return submission.feedback ? "failed" : "pending";

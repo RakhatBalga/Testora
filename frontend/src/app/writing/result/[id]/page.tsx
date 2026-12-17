@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, Loader2, RefreshCw } from "lucide-react";
 import {
   api,
   type WritingSubmission,
@@ -10,6 +10,7 @@ import {
 import { useRequireAuth } from "@/shared/auth";
 import { FeedbackCard, EssayComparison } from "@/features/feedback";
 import { ReviewStatusNotice, reviewState } from "@/features/feedback";
+import { useGradingPoll } from "@/features/writing-task";
 import { Badge } from "@/shared/ui";
 import { Button, Card } from "@/shared/ui";
 import { LinkButton } from "@/shared/ui";
@@ -35,6 +36,9 @@ export default function WritingResultPage() {
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
   }, [token, submissionId]);
+
+  // Queue mode answers 202 and grades in the background: poll until it is done.
+  const { polling } = useGradingPoll(submission, api.getWritingSubmission, setSubmission);
 
   const handleRetry = async () => {
     if (!submission || retrying) return;
@@ -85,7 +89,22 @@ export default function WritingResultPage() {
         </div>
       </Card>
 
-      {reviewState(submission) === "pending" ? (
+      {polling ? (
+        <Card className="p-6">
+          <div className="flex items-start gap-3" role="status" aria-live="polite">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+              <Loader2 className="h-5 w-5 animate-spin" />
+            </span>
+            <div>
+              <h2 className="font-semibold text-slate-900">Grading your essay…</h2>
+              <p className="mt-1 text-sm leading-relaxed text-slate-600">
+                Your essay is saved and the review is running. This page updates by itself when it is ready,
+                usually within a minute. You can leave and come back later.
+              </p>
+            </div>
+          </div>
+        </Card>
+      ) : reviewState(submission) === "pending" ? (
         <ReviewStatusNotice state="pending" onRefresh={async () => {
           setSubmission(await api.getWritingSubmission(submissionId));
         }} />

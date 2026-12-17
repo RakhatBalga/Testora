@@ -3,7 +3,7 @@
 The use cases call `get_writing_grader()` and its siblings; which provider
 answers (mock, Gemini, Qwen, ...) is decided outside the application layer and
 registered once with `configure` (see `app/bootstrap.py`). The same holds for
-the cache (`get_cache`).
+the grading job queue (`get_grading_queue`) and the cache (`get_cache`).
 """
 
 from typing import Any, Callable, Protocol
@@ -27,6 +27,25 @@ class VocabularyCoach(Protocol):
     def enrich_word(self, *, word: str, context: str | None, native_language: str | None) -> Any: ...
 
     def generate_quiz(self, *, words: list[dict], native_language: str | None, num_questions: int) -> Any: ...
+
+
+class GradingQueue(Protocol):
+    """Hands a stored submission to a background worker for grading."""
+
+    def enqueue_writing(self, submission_id: int) -> bool:
+        """Enqueue the grading job of one submission.
+
+        The job id is derived from the submission id, so enqueueing a submission
+        whose job is still waiting or running is a no-op that returns False.
+        Raises QueueUnavailable when the queue cannot be reached.
+        """
+        ...
+
+    def ping(self) -> bool: ...
+
+
+class QueueUnavailable(Exception):
+    """The job queue could not accept a job (broker down or unreachable)."""
 
 
 class Cache(Protocol):
@@ -58,6 +77,10 @@ def configure(
     _providers.update(writing=writing_grader, speaking=speaking_grader, vocabulary=vocabulary_coach)
 
 
+def configure_queue(grading_queue: Callable[[], GradingQueue]) -> None:
+    _providers["grading_queue"] = grading_queue
+
+
 def configure_cache(cache: Callable[[], Cache]) -> None:
     _providers["cache"] = cache
 
@@ -80,6 +103,10 @@ def get_speaking_grader() -> SpeakingGrader:
 
 def get_vocabulary_coach() -> VocabularyCoach:
     return _resolve("vocabulary")
+
+
+def get_grading_queue() -> GradingQueue:
+    return _resolve("grading_queue")
 
 
 def get_cache() -> Cache:

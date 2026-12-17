@@ -3,19 +3,25 @@
 Quota rules: a submission only costs a free review if the AI was actually
 called and succeeded. Pre-check rejections (Band 0) and failed or interrupted
 gradings are free.
+
+Grading modes (`GRADING_MODE`):
+* sync (default): the submit request grades the essay itself.
+* queue: the submit request stores it as "queued" and enqueues a job through
+  the `GradingQueue` port; the worker calls `grade_queued_writing`.
+Statuses: queued -> pending (grading) -> graded | failed.
 """
 
 import logging
 import threading
 from datetime import datetime, timedelta
 
-from app.application.errors import ApplicationError, Conflict, NotFound
-from sqlalchemy import func, select
+from app.application.errors import ApplicationError, Conflict, NotFound, ServiceUnavailable
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.application.catalog import WRITING_TASKS_KEY, cached_catalog
-from app.application.ai_gate import grading_admission, run_graded_pair
+from app.application.ai_gate import GradingBusy, grading_admission, run_graded_pair
 from app.application.mistakes import clear_mistakes, record_mistakes
 from app.application.quota import (
     enforce_free_quota,
@@ -26,7 +32,7 @@ from app.application.quota import (
 from app.application.writing_precheck import validate_writing_submission, zero_band_feedback
 from app.domain.models.user import User
 from app.domain.models.writing import WritingSubmission, WritingTask
-from app.application.ports import get_writing_grader
+from app.application.ports import QueueUnavailable, get_grading_queue, get_writing_grader
 from app.infrastructure.config import settings
 from app.infrastructure.time import utcnow
 
@@ -35,6 +41,11 @@ logger = logging.getLogger("testora.writing")
 # Shown instead of provider/exception text, which may contain internals.
 GRADING_FAILED_SUMMARY = "Automatic grading could not be completed. Your free review was not used; please try again."
 INTERRUPTED_SUMMARY = "Grading was interrupted before it finished. Your free review was not used; please retry."
+QUEUE_UNAVAILABLE_MESSAGE = "Grading is unavailable right now. Your essay was not sent; please try again in a minute."
+
+# A submission in one of these states is still owned by a grading (waiting in
+# the queue or running); it can be neither retried nor submitted again.
+IN_FLIGHT_STATUSES = ("queued", "pending")
 
 # The same essay sent again this soon after its review finished is a repeated
 # click or a retry after a client timeout (the browser gives up after 7 minutes
@@ -57,15 +68,16 @@ def _failure_feedback(summary: str) -> dict:
 def reconcile_stale_writing(db: Session, user_id: int | None = None, *, started_before: datetime | None = None) -> int:
     """Mark gradings abandoned by a dead worker as failed so they can be retried.
 
-    By default a pending row is dead once it is older than the stale window.
-    `started_before` replaces that cutoff: the startup sweep passes the boot time
-    of this process, because a grading runs inside its request and so cannot
+    By default a queued or pending row is dead once it is older than the stale
+    window (a lost job, a stopped worker, a killed process). `started_before`
+    replaces that cutoff: the sync-mode startup sweep passes the boot time of
+    this process, because a grading runs inside its request and so cannot
     outlive the process that started it.
     """
     cutoff = started_before or utcnow() - timedelta(minutes=settings.grading_stale_minutes)
     marker = WritingSubmission.status_updated_at
     query = db.query(WritingSubmission).filter(
-        WritingSubmission.status == "pending",
+        WritingSubmission.status.in_(IN_FLIGHT_STATUSES),
         (marker < cutoff) | (marker.is_(None) & (WritingSubmission.created_at < cutoff)),
     )
     if user_id is not None:
@@ -148,7 +160,11 @@ def _find_duplicate(db: Session, user: User, task: WritingTask, text: str, now: 
         WritingSubmission.task_id == task.id,
         WritingSubmission.text == text,
     )
-    pending = same_essay.filter(WritingSubmission.status == "pending").order_by(WritingSubmission.id.desc()).first()
+    pending = (
+        same_essay.filter(WritingSubmission.status.in_(IN_FLIGHT_STATUSES))
+        .order_by(WritingSubmission.id.desc())
+        .first()
+    )
     if pending is not None:
         return pending
     finished_at = func.coalesce(WritingSubmission.status_updated_at, WritingSubmission.created_at)
@@ -196,8 +212,11 @@ def submit_writing(
     """Grade an essay.
 
     Idempotent: a repeated `submission_key` returns the first submission whatever
-    its status (pending, graded, failed, rejected) and never charges again.
+    its status (queued, pending, graded, failed, rejected) and never charges again.
     Without a key, an identical essay sent again shortly after is matched by text.
+
+    In queue mode the essay is stored as "queued" and returned at once; the
+    worker grades it. The pre-check, duplicate and quota checks are the same.
     """
     existing = find_submission_by_key(db, user.id, submission_key)
     if existing is not None:
@@ -236,13 +255,20 @@ def submit_writing(
             task_id=task.id,
             text=text,
             word_count=precheck.word_count,
-            status="pending",
+            status="queued" if settings.queue_mode else "pending",
             status_updated_at=now,
             submission_key=submission_key,
         )
         sub, created = _insert_submission(db, sub)
         if not created:
             return sub
+    if settings.queue_mode:
+        if not _enqueue(sub.id):
+            # The queue refused the job: withdraw the row so the essay can be resent.
+            db.delete(sub)
+            db.commit()
+            raise ServiceUnavailable(QUEUE_UNAVAILABLE_MESSAGE, headers={"Retry-After": "30"})
+        return sub
     try:
         return _grade_and_persist(db, user, sub, task)
     except ApplicationError:
@@ -258,7 +284,104 @@ def retry_writing(db: Session, user: User, submission_id: int) -> WritingSubmiss
     sub = get_owned_submission(db, user, submission_id)  # also reconciles stale pending rows
     if sub.status != "failed":
         raise Conflict("Only failed writing submissions can be retried")
-    return _grade_and_persist(db, user, sub, sub.task)
+    if not settings.queue_mode:
+        return _grade_and_persist(db, user, sub, sub.task)
+    enforce_free_quota(db, WritingSubmission, user, settings.FREE_WRITING_SUBMISSIONS, "writing")
+    if not _set_status(db, sub.id, "queued", only_from=("failed",)):
+        raise Conflict("Only failed writing submissions can be retried")
+    if not _enqueue(sub.id):
+        _set_status(db, sub.id, "failed", only_from=("queued",))
+        raise ServiceUnavailable(QUEUE_UNAVAILABLE_MESSAGE, headers={"Retry-After": "30"})
+    db.refresh(sub)
+    return sub
+
+
+def _enqueue(submission_id: int) -> bool:
+    """Hand a committed "queued" row to the worker. False when the queue is down."""
+    try:
+        if not get_grading_queue().enqueue_writing(submission_id):
+            # Its job is already waiting or running: that job will grade it.
+            logger.info("Grading job for writing submission %s is already queued", submission_id)
+        return True
+    except QueueUnavailable:
+        logger.exception("Could not enqueue grading of writing submission %s", submission_id)
+        return False
+
+
+def _set_status(db: Session, submission_id: int, status: str, *, only_from: tuple[str, ...]) -> bool:
+    """Atomically move a submission to `status` if it is in one of `only_from`."""
+    changed = db.execute(
+        update(WritingSubmission)
+        .where(WritingSubmission.id == submission_id, WritingSubmission.status.in_(only_from))
+        .values(status=status, band=None, status_updated_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return changed.rowcount == 1
+
+
+def grade_queued_writing(db: Session, submission_id: int) -> str:
+    """Worker entry point: grade one queued submission with the same rules as sync mode.
+
+    Returns "graded", "failed" or "skipped". A submission that is no longer
+    queued (already graded, failed by the stale sweep, or picked up by another
+    job) is skipped, so a duplicate or late job never grades twice.
+    Transient errors propagate (GradingBusy, database errors) so the worker can
+    retry: call `requeue_writing` or, after the last try, `fail_writing`.
+    """
+    sub = db.get(WritingSubmission, submission_id)
+    if sub is None or sub.status != "queued":
+        logger.info(
+            "Skipping grading job for writing submission %s (status %s)",
+            submission_id,
+            None if sub is None else sub.status,
+        )
+        return "skipped"
+    user = db.get(User, sub.user_id)
+    try:
+        result = _grade_and_persist(db, user, sub, sub.task)
+    except GradingBusy:
+        raise
+    except Conflict as exc:
+        # Graded meanwhile, or another grading holds this submission's lock.
+        logger.info("Skipping grading job for writing submission %s: %s", submission_id, exc.detail)
+        return "skipped"
+    except ApplicationError as exc:
+        # Refused before any model call (lifetime quota, daily or global budget):
+        # nothing was charged; tell the user why on the result page.
+        detail = exc.detail
+        message = detail.get("message") if isinstance(detail, dict) else detail
+        _mark_failed(db, submission_id, str(message or GRADING_FAILED_SUMMARY))
+        return "failed"
+    return "graded" if result.status == "graded" else result.status
+
+
+def requeue_writing(db: Session, submission_id: int) -> bool:
+    """Put a submission whose job failed on a transient error back in the queue state."""
+    db.rollback()
+    return _set_status(db, submission_id, "queued", only_from=("queued", "pending", "failed"))
+
+
+def fail_writing(db: Session, submission_id: int) -> bool:
+    """Give up on a job: mark its submission failed (refund handled by its reservation)."""
+    db.rollback()
+    return _mark_failed(db, submission_id, GRADING_FAILED_SUMMARY)
+
+
+def _mark_failed(db: Session, submission_id: int, summary: str) -> bool:
+    sub = db.get(WritingSubmission, submission_id)
+    if sub is None or sub.status not in (*IN_FLIGHT_STATUSES, "failed"):
+        return False
+    # Keep the stored record of a grading that already failed with feedback.
+    if not (sub.status == "failed" and sub.feedback is not None):
+        sub.feedback = _failure_feedback(summary)
+    sub.status = "failed"
+    sub.band = None
+    sub.status_updated_at = utcnow()
+    # A lock left by a killed grading must not block the user's retry.
+    release_resource(db, f"writing:{sub.id}")
+    db.commit()
+    return True
 
 
 def _grade_and_persist(db: Session, user: User, submission: WritingSubmission, task: WritingTask) -> WritingSubmission:
@@ -272,7 +395,7 @@ def _grade_and_persist(db: Session, user: User, submission: WritingSubmission, t
             resource=f"writing:{submission.id}",
         ) as reservation:
             db.refresh(submission)
-            if submission.status not in ("failed", "pending"):
+            if submission.status not in ("failed", *IN_FLIGHT_STATUSES):
                 raise Conflict("This submission was already graded")
             submission.status = "pending"
             submission.status_updated_at = utcnow()

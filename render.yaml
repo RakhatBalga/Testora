@@ -73,3 +73,35 @@ services:
         sync: false
       - key: LOG_LEVEL
         value: INFO
+      # Writing grading mode: "sync" (default, grades inside the request) or "queue"
+      # (needs REDIS_URL and the worker below). Production stays on sync until a
+      # Redis instance and a worker are provisioned.
+      # - key: GRADING_MODE
+      #   value: queue
+      # Shared rate limiter + catalogue cache (and the queue in queue mode). Empty =
+      # in-process limiter and cache, as today.
+      # - key: REDIS_URL
+      #   fromService:
+      #     type: keyvalue
+      #     name: testora-redis
+      #     property: connectionString
+
+  # Optional, for GRADING_MODE=queue. Left out of the free deployment: Render
+  # background workers have no free plan, and a free Key Value instance is
+  # in-memory only. To enable, uncomment both, copy the web service's env vars
+  # to the worker, then set GRADING_MODE=queue and REDIS_URL on both services.
+  # - type: worker
+  #   name: testora-grading-worker
+  #   runtime: docker
+  #   plan: starter
+  #   dockerfilePath: ./backend/Dockerfile
+  #   dockerContext: ./backend
+  #   dockerCommand: arq app.worker.WorkerSettings
+  #   autoDeployTrigger: checksPass
+  #   envVars:
+  #     - fromGroup: testora-backend   # or repeat the web service's envVars
+  # - type: keyvalue
+  #   name: testora-redis
+  #   plan: free
+  #   maxmemoryPolicy: noeviction
+  #   ipAllowList: []   # private network only
