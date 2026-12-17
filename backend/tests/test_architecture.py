@@ -47,6 +47,17 @@ def test_application_reaches_ai_providers_only_through_its_ports():
     assert _violations("application", ("app.infrastructure.ai",)) == []
 
 
+def test_application_reaches_the_queue_and_cache_only_through_its_ports():
+    forbidden = (
+        "arq",
+        "redis",
+        "app.infrastructure.queue",
+        "app.infrastructure.cache",
+        "app.infrastructure.redis_client",
+    )
+    assert _violations("application", forbidden) == []
+
+
 def test_api_layer_does_not_run_orm_queries():
     offenders = [
         f"{path.relative_to(APP)}:{number}"

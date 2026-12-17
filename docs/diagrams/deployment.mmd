@@ -22,6 +22,11 @@ flowchart TB
         DB[("<b>PostgreSQL</b><br/>managed, TLS")]
     end
 
+    subgraph Optional["Optional, not provisioned (GRADING_MODE=queue)"]
+        WK["<b>arq grading worker</b><br/>same image, arq app.worker.WorkerSettings"]
+        RD[("<b>Redis</b><br/>job queue · rate limits · cache")]
+    end
+
     GEM["<b>Google Gemini API</b>"]
     GOO["<b>Google OAuth 2.0</b>"]
 
@@ -36,3 +41,10 @@ flowchart TB
     API -- "HTTPS" --> GOO
     REPO -. "deploy main" .-> FE
     REPO -. "deploy main" .-> API
+    API -. "enqueue, limits, cache" .-> RD
+    WK -. "jobs" .-> RD
+    WK -. "SQL over TLS" .-> DB
+    WK -. "HTTPS" .-> GEM
+
+    classDef dashed stroke-dasharray: 6 4
+    class WK,RD dashed

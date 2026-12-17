@@ -1,8 +1,9 @@
-"""AI capabilities the use cases need, as interfaces.
+"""Capabilities the use cases need, as interfaces.
 
 The use cases call `get_writing_grader()` and its siblings; which provider
 answers (mock, Gemini, Qwen, ...) is decided outside the application layer and
-registered once with `configure` (see `app/bootstrap.py`).
+registered once with `configure` (see `app/bootstrap.py`). The same holds for
+the grading job queue (`get_grading_queue`) and the cache (`get_cache`).
 """
 
 from typing import Any, Callable, Protocol
@@ -28,6 +29,41 @@ class VocabularyCoach(Protocol):
     def generate_quiz(self, *, words: list[dict], native_language: str | None, num_questions: int) -> Any: ...
 
 
+class GradingQueue(Protocol):
+    """Hands a stored submission to a background worker for grading."""
+
+    def enqueue_writing(self, submission_id: int) -> bool:
+        """Enqueue the grading job of one submission.
+
+        The job id is derived from the submission id, so enqueueing a submission
+        whose job is still waiting or running is a no-op that returns False.
+        Raises QueueUnavailable when the queue cannot be reached.
+        """
+        ...
+
+    def ping(self) -> bool: ...
+
+
+class QueueUnavailable(Exception):
+    """The job queue could not accept a job (broker down or unreachable)."""
+
+
+class Cache(Protocol):
+    """Key-value cache with a time to live. Values are JSON-serialisable.
+
+    Implementations never raise on a backend outage: a failed read is a miss,
+    a failed write or delete is logged and ignored.
+    """
+
+    def get(self, key: str) -> Any | None: ...
+
+    def set(self, key: str, value: Any, ttl_seconds: int) -> None: ...
+
+    def delete(self, key: str) -> None: ...
+
+    def delete_prefix(self, prefix: str) -> int: ...
+
+
 _providers: dict[str, Callable[[], Any]] = {}
 
 
@@ -39,6 +75,14 @@ def configure(
 ) -> None:
     """Register the factories that build each capability (called at startup)."""
     _providers.update(writing=writing_grader, speaking=speaking_grader, vocabulary=vocabulary_coach)
+
+
+def configure_queue(grading_queue: Callable[[], GradingQueue]) -> None:
+    _providers["grading_queue"] = grading_queue
+
+
+def configure_cache(cache: Callable[[], Cache]) -> None:
+    _providers["cache"] = cache
 
 
 def _resolve(name: str):
@@ -59,3 +103,11 @@ def get_speaking_grader() -> SpeakingGrader:
 
 def get_vocabulary_coach() -> VocabularyCoach:
     return _resolve("vocabulary")
+
+
+def get_grading_queue() -> GradingQueue:
+    return _resolve("grading_queue")
+
+
+def get_cache() -> Cache:
+    return _resolve("cache")

@@ -4,6 +4,7 @@ import { ReviewStatusNotice, reviewState } from "./ReviewStatusNotice";
 
 it.each([
   [{ status: "pending", band: null, feedback: { summary: "old failure" } }, "pending"],
+  [{ status: "queued", band: null, feedback: null }, "pending"],
   [{ status: "failed", band: null, feedback: null }, "failed"],
   [{ band: null, feedback: null }, "pending"],
   [{ band: null, feedback: { summary: "provider failed" } }, "failed"],

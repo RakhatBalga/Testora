@@ -1,3 +1,5 @@
 -r requirements.txt
 pytest
 ruff==0.17.2
+# In-memory Redis for the rate limiter and cache tests; [lua] runs the rate-limit script.
+fakeredis[lua]==2.41.0

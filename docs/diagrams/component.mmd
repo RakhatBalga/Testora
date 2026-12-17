@@ -9,26 +9,31 @@ flowchart TB
     subgraph BE["Backend — FastAPI, Clean Architecture"]
         direction TB
         API["<b>api/</b> — REST routers<br/>auth · tests · listening · writing · speaking<br/>analytics · learning · history · vocabulary"]
-        APP["<b>application/</b> — use-case services<br/>grading pipeline · mistakes · weakness and band gap<br/>daily plan · study plan · history · vocabulary · OAuth"]
+        APP["<b>application/</b> — use-case services<br/>grading pipeline · mistakes · weakness and band gap<br/>daily plan · study plan · history · vocabulary · OAuth<br/>ports: graders · grading queue · cache"]
         DOM["<b>domain/</b> — entities and pure rules<br/>models · answer scoring · IELTS band conversion"]
-        INF["<b>infrastructure/</b> — adapters<br/>database · AI provider (mock | claude | gemini; qwen self-hosted)<br/>security (JWT) · rate limiting · config"]
+        INF["<b>infrastructure/</b> — adapters<br/>database · AI provider (mock | claude | gemini; qwen self-hosted)<br/>security (JWT) · rate limiting · config<br/>arq queue · cache (Redis | in-memory)"]
+        WRK["<b>app/worker.py</b> — arq grading worker<br/>GRADING_MODE=queue"]
         API --> APP --> DOM
         APP --> INF
+        WRK --> APP
     end
 
     ML["<b>backend/ml</b> — research, integration planned<br/>Speaking: Whisper ASR, fluency features, regression<br/>Adaptive: Rasch / IRT, knowledge tracing"]
     CLI["<b>Content tooling</b> (CLI)<br/>content_tools.importer · validate_*"]
 
     PG[("<b>PostgreSQL</b><br/>Neon, Alembic migrations")]
+    RD[("<b>Redis</b> (optional)<br/>job queue · rate limits · cache")]
     GEM["<b>Google Gemini API</b>"]
     GOO["<b>Google OAuth 2.0</b>"]
 
     FE -- "REST / JSON over HTTPS, JWT" --> API
     INF --> PG
+    INF -.-> RD
+    WRK -.-> RD
     INF -- "HTTPS" --> GEM
     API -- "OAuth code exchange" --> GOO
     CLI --> PG
     ML -. "offline pseudonymised export" .-> PG
 
     classDef dashed stroke-dasharray: 6 4
-    class ML,CLI dashed
+    class ML,CLI,WRK,RD dashed

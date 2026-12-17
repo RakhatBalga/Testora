@@ -29,9 +29,18 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U testora -d testora_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      # Runs tests/test_arq_queue_redis.py (the arq queue and worker on a real Redis).
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       DATABASE_URL: postgresql://testora:testora-ci@localhost:5432/testora_test
       TEST_POSTGRES_URL: postgresql://testora:testora-ci@localhost:5432/testora_test
+      TEST_REDIS_URL: redis://localhost:6379/15
       SECRET_KEY: ci-only-test-secret
       AI_PROVIDER: mock
     defaults:

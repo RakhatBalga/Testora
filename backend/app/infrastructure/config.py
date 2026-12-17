@@ -132,6 +132,26 @@ class Settings(BaseSettings):
     # Max time a request waits for a free grading slot before getting a 503.
     GRADING_QUEUE_TIMEOUT_SECONDS: int = 30
 
+    # Redis for the job queue, the shared rate limiter and the cache.
+    # Empty = no Redis: in-process rate limiting and an in-process cache.
+    REDIS_URL: str = ""
+    # Where Writing grading runs. "sync": inside the POST /writing/submit request
+    # (the default, no Redis needed). "queue": the request stores the essay as
+    # "queued", enqueues a job and answers 202; the arq worker
+    # (`arq app.worker.WorkerSettings`) grades it. Queue mode needs REDIS_URL.
+    GRADING_MODE: Literal["sync", "queue"] = "sync"
+    # How many times the worker runs one grading job when it fails on a transient
+    # error (database or Redis blip, grading slots busy) before marking it failed.
+    GRADING_JOB_MAX_TRIES: int = Field(default=3, ge=1)
+    # Seconds a content catalogue response (GET /tests, GET /writing/tasks) stays
+    # cached. The catalogue changes only on content import, which clears it.
+    # 0 disables the catalogue cache.
+    CATALOG_CACHE_TTL_SECONDS: int = Field(default=300, ge=0)
+
+    @property
+    def queue_mode(self) -> bool:
+        return self.GRADING_MODE == "queue"
+
     @property
     def quota_exempt_user_ids(self) -> set[int]:
         return {int(u.strip()) for u in self.QUOTA_EXEMPT_USER_IDS.split(",") if u.strip().isdigit()}
